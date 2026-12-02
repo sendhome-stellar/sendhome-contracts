@@ -1,0 +1,408 @@
+#![cfg(test)]
+
+use crate::{EarmarkStatus, SendHomeVault, SendHomeVaultClient, VaultError};
+use soroban_sdk::{
+    testutils::{Address as _, Events, Ledger},
+    token::{Client as TokenClient, StellarAssetClient},
+    Address, Env, String, Vec,
+};
+
+struct TestFixture<'a> {
+    env: Env,
+    client: SendHomeVaultClient<'a>,
+    token_id: Address,
+    token: TokenClient<'a>,
+    sender: Address,
+    beneficiary_a: Address,
+    beneficiary_b: Address,
+    school_payee: Address,
+    stranger: Address,
+}
+
+fn setup<'a>() -> TestFixture<'a> {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
+
+    let contract_id = env.register(SendHomeVault, ());
+    let client = SendHomeVaultClient::new(&env, &contract_id);
+
+    let token_issuer = Address::generate(&env);
+    let token_sac = env.register_stellar_asset_contract_v2(token_issuer);
+    let token_id = token_sac.address();
+    let token = TokenClient::new(&env, &token_id);
+    let token_admin = StellarAssetClient::new(&env, &token_id);
+
+    let sender = Address::generate(&env);
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+    let school_payee = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    token_admin.mint(&sender, &10_000_000_000); // 1,000 USDC (7 decimals)
+
+    TestFixture {
+        env,
+        client,
+        token_id,
+        token,
+        sender,
+        beneficiary_a,
+        beneficiary_b,
+        school_payee,
+        stranger,
+    }
+}
+
+#[test]
+fn test_create_vault_deposit_and_claim_with_carry_over_cap() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100_000_000)); // 10 USDC / period
+    bens.push_back((f.beneficiary_b.clone(), 50_000_000)); // 5 USDC / period
+
+    let period_secs = 7 * 24 * 60 * 60; // weekly
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &period_secs, &2);
+    assert_eq!(vault_id, 1);
+
+    let new_balance = f.client.deposit(&vault_id, &f.sender, &1_000_000_000);
+    assert_eq!(new_balance, 1_000_000_000);
+
+    // Before first period elapses, nothing is claimable.
+    assert_eq!(
+        f.client.try_claim_allowance(&vault_id, &f.beneficiary_a),
+        Err(Ok(VaultError::NothingToClaim))
+    );
+
+    // Advance 4 periods; carry-over cap is 2 periods => capped at 200_000_000.
+    f.env
+        .ledger()
+        .set_timestamp(1_000_000 + 4 * period_secs + 123);
+    assert_eq!(
+        f.client
+            .get_claimable_allowance(&vault_id, &f.beneficiary_a),
+        200_000_000
+    );
+
+    let claimed = f.client.claim_allowance(&vault_id, &f.beneficiary_a);
+    assert_eq!(claimed, 200_000_000);
+    assert_eq!(f.token.balance(&f.beneficiary_a), 200_000_000);
+
+    // Remainder of period should not be claimable until next full period.
+    assert_eq!(
+        f.client.try_claim_allowance(&vault_id, &f.beneficiary_a),
+        Err(Ok(VaultError::NothingToClaim))
+    );
+
+    // Beneficiary B (uncapped up to 2 periods = 100_000_000) claims.
+    let claimed_b = f.client.claim_allowance(&vault_id, &f.beneficiary_b);
+    assert_eq!(claimed_b, 100_000_000);
+}
+
+#[test]
+fn test_uncapped_carry_over_and_partial_balance_payout() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0); // 0 = uncapped
+    f.client.deposit(&vault_id, &f.sender, &250);
+
+    // 4 periods elapsed => 400 accrued, but vault only has 250.
+    f.env.ledger().set_timestamp(1_000_000 + 4 * 60);
+    assert_eq!(
+        f.client
+            .get_claimable_allowance(&vault_id, &f.beneficiary_a),
+        250
+    );
+
+    let claimed = f.client.claim_allowance(&vault_id, &f.beneficiary_a);
+    assert_eq!(claimed, 250);
+
+    let info = f.client.get_beneficiary(&vault_id, &f.beneficiary_a);
+    assert_eq!(info.accrued_unclaimed, 150);
+    assert_eq!(info.total_claimed, 250);
+
+    // Sender tops up vault; beneficiary can immediately claim the remaining 150.
+    f.client.deposit(&vault_id, &f.sender, &200);
+    let claimed_rest = f.client.claim_allowance(&vault_id, &f.beneficiary_a);
+    assert_eq!(claimed_rest, 150);
+}
+
+#[test]
+fn test_earmark_create_release_and_expiry_reclaim() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &100, &0);
+    f.client.deposit(&vault_id, &f.sender, &1_000);
+
+    let school_label = String::from_str(&f.env, "Lagos Secondary School Fees");
+    let earmark_id = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &600,
+        &school_label,
+        &1_005_000,
+    );
+    assert_eq!(earmark_id, 1);
+
+    // Earmarked funds cannot be withdrawn by sender via withdraw_remaining.
+    assert_eq!(
+        f.client.try_withdraw_remaining(&vault_id, &f.sender, &500),
+        Err(Ok(VaultError::InsufficientBalance))
+    );
+
+    // Stranger cannot release earmark.
+    assert_eq!(
+        f.client
+            .try_release_earmark(&vault_id, &earmark_id, &f.stranger),
+        Err(Ok(VaultError::Unauthorized))
+    );
+
+    // Beneficiary releases earmark -> funds go strictly to school_payee.
+    let released = f
+        .client
+        .release_earmark(&vault_id, &earmark_id, &f.beneficiary_a);
+    assert_eq!(released, 600);
+    assert_eq!(f.token.balance(&f.school_payee), 600);
+    assert_eq!(
+        f.client.get_earmark(&vault_id, &earmark_id).status,
+        EarmarkStatus::Released
+    );
+
+    // Cannot release twice.
+    assert_eq!(
+        f.client
+            .try_release_earmark(&vault_id, &earmark_id, &f.sender),
+        Err(Ok(VaultError::EarmarkNotActive))
+    );
+
+    // Create second earmark and let it expire -> reclaim returns it to available balance.
+    let clinic_label = String::from_str(&f.env, "Clinic Checkup");
+    let earmark_2 = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &300,
+        &clinic_label,
+        &1_002_000,
+    );
+
+    assert_eq!(
+        f.client
+            .try_reclaim_earmark(&vault_id, &earmark_2, &f.sender),
+        Err(Ok(VaultError::EarmarkNotExpired))
+    );
+
+    f.env.ledger().set_timestamp(1_002_000);
+
+    // Expired earmark cannot be released.
+    assert_eq!(
+        f.client
+            .try_release_earmark(&vault_id, &earmark_2, &f.sender),
+        Err(Ok(VaultError::EarmarkExpired))
+    );
+
+    let reclaimed = f.client.reclaim_earmark(&vault_id, &earmark_2, &f.sender);
+    assert_eq!(reclaimed, 300);
+    assert_eq!(
+        f.client.get_earmark(&vault_id, &earmark_2).status,
+        EarmarkStatus::Reclaimed
+    );
+
+    // Sender can now withdraw the full 400 remaining balance.
+    let bal_after = f.client.withdraw_remaining(&vault_id, &f.sender, &400);
+    assert_eq!(bal_after, 0);
+}
+
+#[test]
+fn test_beneficiary_management_pause_and_all_error_variants() {
+    let f = setup();
+
+    // InvalidPeriod
+    let empty_bens: Vec<(Address, i128)> = Vec::new(&f.env);
+    assert_eq!(
+        f.client
+            .try_create_vault(&f.sender, &f.token_id, &empty_bens, &0, &0),
+        Err(Ok(VaultError::InvalidPeriod))
+    );
+
+    // InvalidAmount in beneficiary list
+    let mut bad_bens = Vec::new(&f.env);
+    bad_bens.push_back((f.beneficiary_a.clone(), 0));
+    assert_eq!(
+        f.client
+            .try_create_vault(&f.sender, &f.token_id, &bad_bens, &60, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    );
+
+    // DuplicateBeneficiary
+    let mut dup_bens = Vec::new(&f.env);
+    dup_bens.push_back((f.beneficiary_a.clone(), 50));
+    dup_bens.push_back((f.beneficiary_a.clone(), 100));
+    assert_eq!(
+        f.client
+            .try_create_vault(&f.sender, &f.token_id, &dup_bens, &60, &0),
+        Err(Ok(VaultError::DuplicateBeneficiary))
+    );
+
+    // VaultNotFound
+    assert_eq!(
+        f.client.try_get_vault(&999),
+        Err(Ok(VaultError::VaultNotFound))
+    );
+
+    // Valid vault
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 50));
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+
+    // Unauthorized sender calls
+    assert_eq!(
+        f.client.try_deposit(&vault_id, &f.stranger, &100),
+        Err(Ok(VaultError::Unauthorized))
+    );
+    assert_eq!(
+        f.client.try_pause(&vault_id, &f.stranger),
+        Err(Ok(VaultError::Unauthorized))
+    );
+
+    // InvalidAmount on deposit
+    assert_eq!(
+        f.client.try_deposit(&vault_id, &f.sender, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    );
+
+    f.client.deposit(&vault_id, &f.sender, &500);
+
+    // EmptyLabel & InvalidExpiry on create_earmark
+    assert_eq!(
+        f.client.try_create_earmark(
+            &vault_id,
+            &f.sender,
+            &f.school_payee,
+            &100,
+            &String::from_str(&f.env, ""),
+            &1_000_500
+        ),
+        Err(Ok(VaultError::EmptyLabel))
+    );
+    assert_eq!(
+        f.client.try_create_earmark(
+            &vault_id,
+            &f.sender,
+            &f.school_payee,
+            &100,
+            &String::from_str(&f.env, "Rent"),
+            &1_000_000
+        ),
+        Err(Ok(VaultError::InvalidExpiry))
+    );
+
+    // EarmarkNotFound
+    assert_eq!(
+        f.client.try_get_earmark(&vault_id, &42),
+        Err(Ok(VaultError::EarmarkNotFound))
+    );
+
+    // Pause blocks deposit, claim, create_earmark
+    f.client.pause(&vault_id, &f.sender);
+    assert_eq!(
+        f.client.try_deposit(&vault_id, &f.sender, &100),
+        Err(Ok(VaultError::VaultPaused))
+    );
+    assert_eq!(
+        f.client.try_claim_allowance(&vault_id, &f.beneficiary_a),
+        Err(Ok(VaultError::VaultPaused))
+    );
+    f.client.unpause(&vault_id, &f.sender);
+
+    // Add beneficiary_b, update beneficiary_a, remove beneficiary_a
+    f.client
+        .update_beneficiary(&vault_id, &f.sender, &f.beneficiary_b, &75);
+    f.client
+        .update_beneficiary(&vault_id, &f.sender, &f.beneficiary_a, &80);
+    assert_eq!(f.client.get_beneficiaries(&vault_id).len(), 2);
+
+    f.client
+        .remove_beneficiary(&vault_id, &f.sender, &f.beneficiary_a);
+    assert_eq!(
+        f.client.try_get_beneficiary(&vault_id, &f.beneficiary_a),
+        Err(Ok(VaultError::BeneficiaryNotFound))
+    );
+    assert_eq!(
+        f.client
+            .try_remove_beneficiary(&vault_id, &f.sender, &f.beneficiary_a),
+        Err(Ok(VaultError::BeneficiaryNotFound))
+    );
+}
+
+#[test]
+fn test_auth_failure_without_mock_all_auths() {
+    let env = Env::default();
+    let contract_id = env.register(SendHomeVault, ());
+    let client = SendHomeVaultClient::new(&env, &contract_id);
+
+    let sender = Address::generate(&env);
+    let token = Address::generate(&env);
+    let bens = Vec::new(&env);
+
+    // Without mock_all_auths, require_auth() rejects unauthenticated calls.
+    let res = client.try_create_vault(&sender, &token, &bens, &60, &0);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_multi_step_family_remittance_scenario() {
+    let f = setup();
+    let period = 86_400; // daily
+
+    // 1. Sender creates a vault with 2 beneficiaries
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 25_000_000)); // 2.5 USDC/day
+    bens.push_back((f.beneficiary_b.clone(), 15_000_000)); // 1.5 USDC/day
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &period, &3);
+
+    // 2. Sender funds vault with 500 USDC
+    f.client.deposit(&vault_id, &f.sender, &5_000_000_000);
+
+    // 3. Sender earmarks 120 USDC for school fees
+    let earmark_id = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &1_200_000_000,
+        &String::from_str(&f.env, "Term 2 Tuition"),
+        &(1_000_000 + 10 * period),
+    );
+
+    // 4. Advance 2 days -> beneficiaries claim allowances
+    f.env.ledger().set_timestamp(1_000_000 + 2 * period);
+    let claimed_a = f.client.claim_allowance(&vault_id, &f.beneficiary_a);
+    let claimed_b = f.client.claim_allowance(&vault_id, &f.beneficiary_b);
+    assert_eq!(claimed_a, 50_000_000);
+    assert_eq!(claimed_b, 30_000_000);
+
+    // 5. Beneficiary A releases school tuition earmark to approved school address
+    f.client
+        .release_earmark(&vault_id, &earmark_id, &f.beneficiary_a);
+    assert!(!f.env.events().all().events().is_empty());
+    assert_eq!(f.token.balance(&f.school_payee), 1_200_000_000);
+
+    // 6. Verify sender & beneficiary index lists
+    assert_eq!(f.client.get_sender_vaults(&f.sender).len(), 1);
+    assert_eq!(f.client.get_beneficiary_vaults(&f.beneficiary_a).len(), 1);
+}
