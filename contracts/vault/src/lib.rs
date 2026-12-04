@@ -40,9 +40,7 @@ impl SendHomeVault {
         let admin = storage::get_admin(&env)?;
         admin.require_auth();
         env.deployer()
-            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(
-                new_wasm_hash.clone(),
-            ));
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
         storage::extend_instance(&env);
         ContractUpgraded {
             admin,

@@ -429,7 +429,10 @@ fn test_admin_initialize_and_double_init_rejected() {
     let f = setup();
 
     // Before initialization, get_admin returns NotInitialized
-    assert_eq!(f.client.try_get_admin(), Err(Ok(VaultError::NotInitialized)));
+    assert_eq!(
+        f.client.try_get_admin(),
+        Err(Ok(VaultError::NotInitialized))
+    );
 
     // Initialize with sender as admin
     f.client.initialize(&f.sender);
