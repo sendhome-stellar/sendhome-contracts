@@ -406,3 +406,20 @@ fn test_multi_step_family_remittance_scenario() {
     assert_eq!(f.client.get_sender_vaults(&f.sender).len(), 1);
     assert_eq!(f.client.get_beneficiary_vaults(&f.beneficiary_a).len(), 1);
 }
+
+#[test]
+fn test_create_vault_emits_initial_beneficiary_updated_events() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100_000_000));
+    bens.push_back((f.beneficiary_b.clone(), 50_000_000));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &86_400, &0);
+    assert_eq!(vault_id, 1);
+
+    // 2 BeneficiaryUpdated events + 1 VaultCreated event = 3 events
+    let events = f.env.events().all();
+    assert_eq!(events.events().len(), 3);
+}

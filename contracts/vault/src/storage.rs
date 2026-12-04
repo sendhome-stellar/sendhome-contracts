@@ -47,6 +47,7 @@ pub fn set_vault(env: &Env, vault: &VaultInfo) {
     let key = DataKey::Vault(vault.id);
     env.storage().persistent().set(&key, vault);
     extend_persistent(env, &key);
+    extend_instance(env);
 }
 
 pub fn get_beneficiary(
@@ -73,11 +74,13 @@ pub fn set_beneficiary(env: &Env, vault_id: u64, info: &BeneficiaryInfo) {
     let key = DataKey::Beneficiary(vault_id, info.address.clone());
     env.storage().persistent().set(&key, info);
     extend_persistent(env, &key);
+    extend_instance(env);
 }
 
 pub fn remove_beneficiary_record(env: &Env, vault_id: u64, beneficiary: &Address) {
     let key = DataKey::Beneficiary(vault_id, beneficiary.clone());
     env.storage().persistent().remove(&key);
+    extend_instance(env);
 }
 
 pub fn get_earmark(env: &Env, vault_id: u64, earmark_id: u64) -> Result<EarmarkInfo, VaultError> {
@@ -95,6 +98,7 @@ pub fn set_earmark(env: &Env, earmark: &EarmarkInfo) {
     let key = DataKey::Earmark(earmark.vault_id, earmark.id);
     env.storage().persistent().set(&key, earmark);
     extend_persistent(env, &key);
+    extend_instance(env);
 }
 
 pub fn get_sender_vaults(env: &Env, sender: &Address) -> Vec<u64> {

@@ -64,6 +64,13 @@ impl SendHomeVault {
             };
             storage::set_beneficiary(&env, vault_id, &info);
             storage::add_beneficiary_vault(&env, &addr, vault_id);
+
+            BeneficiaryUpdated {
+                vault_id,
+                beneficiary: addr,
+                allowance_per_period: allowance,
+            }
+            .publish(&env);
         }
 
         let vault = VaultInfo {
