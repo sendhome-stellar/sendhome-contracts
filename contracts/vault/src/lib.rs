@@ -12,12 +12,12 @@ mod test;
 pub use errors::VaultError;
 pub use types::{BeneficiaryInfo, DataKey, EarmarkInfo, EarmarkStatus, VaultInfo};
 
-use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String, Vec};
 
 use events::{
-    AllowanceClaimed, BeneficiaryRemoved, BeneficiaryUpdated, Deposited, EarmarkCreated,
-    EarmarkReclaimed, EarmarkReleased, RemainingWithdrawn, VaultCreated, VaultPaused,
-    VaultUnpaused,
+    AllowanceClaimed, BeneficiaryRemoved, BeneficiaryUpdated, ContractUpgraded, Deposited,
+    EarmarkCreated, EarmarkReclaimed, EarmarkReleased, RemainingWithdrawn, VaultCreated,
+    VaultPaused, VaultUnpaused,
 };
 
 #[contract]
@@ -25,6 +25,33 @@ pub struct SendHomeVault;
 
 #[contractimpl]
 impl SendHomeVault {
+    /// Initializes the contract admin for upgrade governance. Can only be called once.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), VaultError> {
+        if storage::has_admin(&env) {
+            return Err(VaultError::AlreadyInitialized);
+        }
+        admin.require_auth();
+        storage::set_admin(&env, &admin);
+        Ok(())
+    }
+
+    /// Upgrades the contract WASM in place. Restricted to the initialized admin.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), VaultError> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(
+                new_wasm_hash.clone(),
+            ));
+        storage::extend_instance(&env);
+        ContractUpgraded {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     /// Creates a new remittance vault with initial beneficiaries and allowance schedule.
     /// Set `carry_over_cap_periods` to `0` for uncapped carry-over, or `> 0` to cap
     /// accumulated unclaimed allowances to `allowance_per_period * carry_over_cap_periods`.
@@ -570,6 +597,10 @@ impl SendHomeVault {
     // -------------------------------------------------------------------------
     // Read-only views
     // -------------------------------------------------------------------------
+
+    pub fn get_admin(env: Env) -> Result<Address, VaultError> {
+        storage::get_admin(&env)
+    }
 
     pub fn get_vault(env: Env, vault_id: u64) -> Result<VaultInfo, VaultError> {
         storage::get_vault(&env, vault_id)

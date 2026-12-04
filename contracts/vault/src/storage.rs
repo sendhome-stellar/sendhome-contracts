@@ -14,6 +14,25 @@ pub fn extend_instance(env: &Env) {
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
 }
 
+pub fn has_admin(env: &Env) -> bool {
+    env.storage().instance().has(&DataKey::Admin)
+}
+
+pub fn get_admin(env: &Env) -> Result<Address, VaultError> {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(VaultError::NotInitialized)?;
+    extend_instance(env);
+    Ok(admin)
+}
+
+pub fn set_admin(env: &Env, admin: &Address) {
+    env.storage().instance().set(&DataKey::Admin, admin);
+    extend_instance(env);
+}
+
 fn extend_persistent(env: &Env, key: &DataKey) {
     env.storage()
         .persistent()

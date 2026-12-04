@@ -423,3 +423,21 @@ fn test_create_vault_emits_initial_beneficiary_updated_events() {
     let events = f.env.events().all();
     assert_eq!(events.events().len(), 3);
 }
+
+#[test]
+fn test_admin_initialize_and_double_init_rejected() {
+    let f = setup();
+
+    // Before initialization, get_admin returns NotInitialized
+    assert_eq!(f.client.try_get_admin(), Err(Ok(VaultError::NotInitialized)));
+
+    // Initialize with sender as admin
+    f.client.initialize(&f.sender);
+    assert_eq!(f.client.get_admin(), f.sender);
+
+    // Second initialize call is rejected
+    assert_eq!(
+        f.client.try_initialize(&f.stranger),
+        Err(Ok(VaultError::AlreadyInitialized))
+    );
+}

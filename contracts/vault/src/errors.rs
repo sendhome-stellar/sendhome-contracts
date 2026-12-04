@@ -21,4 +21,6 @@ pub enum VaultError {
     DuplicateBeneficiary = 14,
     Overflow = 15,
     EmptyLabel = 16,
+    AlreadyInitialized = 17,
+    NotInitialized = 18,
 }

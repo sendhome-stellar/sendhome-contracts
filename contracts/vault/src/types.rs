@@ -4,6 +4,7 @@ use soroban_sdk::{contracttype, Address, String, Vec};
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
+    Admin,
     NextVaultId,
     Vault(u64),
     Beneficiary(u64, Address),
