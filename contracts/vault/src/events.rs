@@ -128,3 +128,26 @@ pub struct ContractUpgraded {
     pub admin: Address,
     pub new_wasm_hash: BytesN<32>,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CarryOverCapUpdated {
+    #[topic]
+    pub vault_id: u64,
+    #[topic]
+    pub sender: Address,
+    pub carry_over_cap_periods: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarmarkExpiryExtended {
+    #[topic]
+    pub vault_id: u64,
+    #[topic]
+    pub earmark_id: u64,
+    #[topic]
+    pub sender: Address,
+    pub old_expires_at: u64,
+    pub new_expires_at: u64,
+}

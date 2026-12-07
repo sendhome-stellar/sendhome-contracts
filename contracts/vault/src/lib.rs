@@ -15,9 +15,9 @@ pub use types::{BeneficiaryInfo, DataKey, EarmarkInfo, EarmarkStatus, VaultInfo}
 use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String, Vec};
 
 use events::{
-    AllowanceClaimed, BeneficiaryRemoved, BeneficiaryUpdated, ContractUpgraded, Deposited,
-    EarmarkCreated, EarmarkReclaimed, EarmarkReleased, RemainingWithdrawn, VaultCreated,
-    VaultPaused, VaultUnpaused,
+    AllowanceClaimed, BeneficiaryRemoved, BeneficiaryUpdated, CarryOverCapUpdated,
+    ContractUpgraded, Deposited, EarmarkCreated, EarmarkExpiryExtended, EarmarkReclaimed,
+    EarmarkReleased, RemainingWithdrawn, VaultCreated, VaultPaused, VaultUnpaused,
 };
 
 /// Maximum number of beneficiaries allowed per vault to bound storage and iteration costs.
@@ -420,6 +420,74 @@ impl SendHomeVault {
         .publish(&env);
 
         Ok(earmark.amount)
+    }
+
+    /// Extends the expiry timestamp of an active earmark.
+    pub fn extend_earmark_expiry(
+        env: Env,
+        vault_id: u64,
+        earmark_id: u64,
+        sender: Address,
+        new_expires_at: u64,
+    ) -> Result<(), VaultError> {
+        sender.require_auth();
+
+        let vault = storage::get_vault(&env, vault_id)?;
+        if vault.sender != sender {
+            return Err(VaultError::Unauthorized);
+        }
+
+        let mut earmark = storage::get_earmark(&env, vault_id, earmark_id)?;
+        if earmark.status != EarmarkStatus::Active {
+            return Err(VaultError::EarmarkNotActive);
+        }
+
+        let now = env.ledger().timestamp();
+        if new_expires_at <= earmark.expires_at || new_expires_at <= now {
+            return Err(VaultError::InvalidExpiry);
+        }
+
+        let old_expires_at = earmark.expires_at;
+        earmark.expires_at = new_expires_at;
+        storage::set_earmark(&env, &earmark);
+
+        EarmarkExpiryExtended {
+            vault_id,
+            earmark_id,
+            sender,
+            old_expires_at,
+            new_expires_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Updates the carry-over cap (in periods; `0` = uncapped) for future allowance settlements.
+    pub fn set_carry_over_cap(
+        env: Env,
+        vault_id: u64,
+        sender: Address,
+        new_cap_periods: u32,
+    ) -> Result<(), VaultError> {
+        sender.require_auth();
+
+        let mut vault = storage::get_vault(&env, vault_id)?;
+        if vault.sender != sender {
+            return Err(VaultError::Unauthorized);
+        }
+
+        vault.carry_over_cap_periods = new_cap_periods;
+        storage::set_vault(&env, &vault);
+
+        CarryOverCapUpdated {
+            vault_id,
+            sender,
+            carry_over_cap_periods: new_cap_periods,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 
     /// Adds a new beneficiary or updates an existing beneficiary's allowance per period.

@@ -507,3 +507,138 @@ fn test_max_beneficiaries_cap() {
         MAX_BENEFICIARIES
     );
 }
+
+#[test]
+fn test_set_carry_over_cap() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+
+    let period_secs = 60;
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &period_secs, &2);
+    f.client.deposit(&vault_id, &f.sender, &1_000);
+
+    // Unauthorized caller rejected.
+    assert_eq!(
+        f.client.try_set_carry_over_cap(&vault_id, &f.stranger, &3),
+        Err(Ok(VaultError::Unauthorized))
+    );
+
+    // Advance 4 periods -> initially capped at 2 * 100 = 200.
+    f.env.ledger().set_timestamp(1_000_000 + 4 * period_secs);
+    assert_eq!(
+        f.client
+            .get_claimable_allowance(&vault_id, &f.beneficiary_a),
+        200
+    );
+
+    // Relax cap to 3 -> claimable becomes 300.
+    f.client.set_carry_over_cap(&vault_id, &f.sender, &3);
+    assert_eq!(
+        f.client
+            .get_claimable_allowance(&vault_id, &f.beneficiary_a),
+        300
+    );
+
+    // Set cap to 0 (uncapped) -> claimable becomes 400.
+    f.client.set_carry_over_cap(&vault_id, &f.sender, &0);
+    assert_eq!(
+        f.client
+            .get_claimable_allowance(&vault_id, &f.beneficiary_a),
+        400
+    );
+    let claimed = f.client.claim_allowance(&vault_id, &f.beneficiary_a);
+    assert_eq!(claimed, 400);
+}
+
+#[test]
+fn test_extend_earmark_expiry() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+    f.client.deposit(&vault_id, &f.sender, &1_000);
+
+    let earmark_id = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &500,
+        &String::from_str(&f.env, "Tuition"),
+        &1_005_000,
+    );
+
+    // Unauthorized caller rejected.
+    assert_eq!(
+        f.client
+            .try_extend_earmark_expiry(&vault_id, &earmark_id, &f.stranger, &1_010_000),
+        Err(Ok(VaultError::Unauthorized))
+    );
+
+    // Non-increasing expiry rejected.
+    assert_eq!(
+        f.client
+            .try_extend_earmark_expiry(&vault_id, &earmark_id, &f.sender, &1_005_000),
+        Err(Ok(VaultError::InvalidExpiry))
+    );
+
+    // Valid extension updates expires_at.
+    f.client
+        .extend_earmark_expiry(&vault_id, &earmark_id, &f.sender, &1_010_000);
+    assert_eq!(
+        f.client.get_earmark(&vault_id, &earmark_id).expires_at,
+        1_010_000
+    );
+
+    // Advance past original expiry (1_005_000), before new expiry (1_010_000).
+    f.env.ledger().set_timestamp(1_006_000);
+    assert_eq!(
+        f.client
+            .try_reclaim_earmark(&vault_id, &earmark_id, &f.sender),
+        Err(Ok(VaultError::EarmarkNotExpired))
+    );
+
+    // Releasing still works before the extended expiry.
+    let released = f
+        .client
+        .release_earmark(&vault_id, &earmark_id, &f.beneficiary_a);
+    assert_eq!(released, 500);
+
+    // Extending a released earmark is rejected.
+    assert_eq!(
+        f.client
+            .try_extend_earmark_expiry(&vault_id, &earmark_id, &f.sender, &1_020_000),
+        Err(Ok(VaultError::EarmarkNotActive))
+    );
+
+    // Create another earmark and advance past its expiry without reclaiming yet.
+    let earmark_2 = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &200,
+        &String::from_str(&f.env, "Clinic"),
+        &1_008_000,
+    );
+    f.env.ledger().set_timestamp(1_012_000);
+
+    // Extending to a timestamp > old_expires_at but <= now is rejected.
+    assert_eq!(
+        f.client
+            .try_extend_earmark_expiry(&vault_id, &earmark_2, &f.sender, &1_010_000),
+        Err(Ok(VaultError::InvalidExpiry))
+    );
+
+    // Extending to > now revives the active earmark's deadline.
+    f.client
+        .extend_earmark_expiry(&vault_id, &earmark_2, &f.sender, &1_015_000);
+    assert_eq!(
+        f.client.release_earmark(&vault_id, &earmark_2, &f.sender),
+        200
+    );
+}
