@@ -20,6 +20,9 @@ use events::{
     VaultPaused, VaultUnpaused,
 };
 
+/// Maximum number of beneficiaries allowed per vault to bound storage and iteration costs.
+pub const MAX_BENEFICIARIES: u32 = 25;
+
 #[contract]
 pub struct SendHomeVault;
 
@@ -65,6 +68,9 @@ impl SendHomeVault {
 
         if period_secs == 0 {
             return Err(VaultError::InvalidPeriod);
+        }
+        if beneficiaries.len() > MAX_BENEFICIARIES {
+            return Err(VaultError::TooManyBeneficiaries);
         }
 
         let vault_id = storage::allocate_vault_id(&env)?;
@@ -452,6 +458,9 @@ impl SendHomeVault {
                 total_claimed: existing.total_claimed,
             }
         } else {
+            if vault.beneficiary_list.len() >= MAX_BENEFICIARIES {
+                return Err(VaultError::TooManyBeneficiaries);
+            }
             vault.beneficiary_list.push_back(beneficiary.clone());
             storage::set_vault(&env, &vault);
             storage::add_beneficiary_vault(&env, &beneficiary, vault_id);

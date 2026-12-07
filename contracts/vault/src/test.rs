@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::{EarmarkStatus, SendHomeVault, SendHomeVaultClient, VaultError};
+use crate::{EarmarkStatus, SendHomeVault, SendHomeVaultClient, VaultError, MAX_BENEFICIARIES};
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
@@ -442,5 +442,68 @@ fn test_admin_initialize_and_double_init_rejected() {
     assert_eq!(
         f.client.try_initialize(&f.stranger),
         Err(Ok(VaultError::AlreadyInitialized))
+    );
+}
+
+#[test]
+fn test_max_beneficiaries_cap() {
+    let f = setup();
+
+    // 26 beneficiaries exceeds MAX_BENEFICIARIES (25).
+    let mut too_many = Vec::new(&f.env);
+    for _ in 0..=MAX_BENEFICIARIES {
+        too_many.push_back((Address::generate(&f.env), 100));
+    }
+    assert_eq!(
+        f.client
+            .try_create_vault(&f.sender, &f.token_id, &too_many, &60, &0),
+        Err(Ok(VaultError::TooManyBeneficiaries))
+    );
+
+    // Exactly MAX_BENEFICIARIES succeeds.
+    let mut at_cap = Vec::new(&f.env);
+    let mut first_ben = None;
+    for _ in 0..MAX_BENEFICIARIES {
+        let addr = Address::generate(&f.env);
+        if first_ben.is_none() {
+            first_ben = Some(addr.clone());
+        }
+        at_cap.push_back((addr, 100));
+    }
+    let first_ben = first_ben.unwrap();
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &at_cap, &60, &0);
+    assert_eq!(
+        f.client.get_beneficiaries(&vault_id).len(),
+        MAX_BENEFICIARIES
+    );
+
+    // Adding a 26th new beneficiary via update_beneficiary is rejected.
+    let extra = Address::generate(&f.env);
+    assert_eq!(
+        f.client
+            .try_update_beneficiary(&vault_id, &f.sender, &extra, &100),
+        Err(Ok(VaultError::TooManyBeneficiaries))
+    );
+
+    // Updating an existing beneficiary while at capacity succeeds.
+    f.client
+        .update_beneficiary(&vault_id, &f.sender, &first_ben, &250);
+    assert_eq!(
+        f.client
+            .get_beneficiary(&vault_id, &first_ben)
+            .allowance_per_period,
+        250
+    );
+
+    // Removing one beneficiary frees a slot for a new one.
+    f.client
+        .remove_beneficiary(&vault_id, &f.sender, &first_ben);
+    f.client
+        .update_beneficiary(&vault_id, &f.sender, &extra, &150);
+    assert_eq!(
+        f.client.get_beneficiaries(&vault_id).len(),
+        MAX_BENEFICIARIES
     );
 }
