@@ -83,25 +83,35 @@ make deploy-testnet
 
 | Function | Authorized Caller | Description |
 | --- | --- | --- |
-| `create_vault(sender, token, beneficiaries, period_secs, carry_over_cap_periods)` | `sender` | Creates a new vault with initial `(Address, i128)` beneficiaries and schedule; returns `u64` `vault_id`. |
+| `initialize(admin)` | `admin` | Initializes the contract admin for upgrade governance (one-time only). |
+| `upgrade(new_wasm_hash)` | `admin` | Upgrades the contract WASM in place. |
+| `create_vault(sender, token, beneficiaries, period_secs, carry_over_cap_periods)` | `sender` | Creates a new vault with initial `(Address, i128)` beneficiaries (max `25`) and schedule; returns `u64` `vault_id`. |
 | `deposit(vault_id, sender, amount)` | `sender` | Transfers `amount` of the vault's SAC token from `sender` into the contract; returns new balance. |
 | `claim_allowance(vault_id, beneficiary)` | `beneficiary` | Settles elapsed periods up to `carry_over_cap_periods` and transfers claimable tokens (bounded by `balance - earmarked_balance`). |
 | `create_earmark(vault_id, sender, payee, amount, label, expires_at)` | `sender` | Reserves `amount` from un-earmarked balance for `payee` until `expires_at`; returns `u64` `earmark_id`. |
+| `create_earmarks(vault_id, sender, items)` | `sender` | Atomically creates multiple `(payee, amount, label, expires_at)` earmarks in one transaction; returns `Vec<u64>`. |
+| `extend_earmark_expiry(vault_id, earmark_id, sender, new_expires_at)` | `sender` | Extends the `expires_at` deadline of an active earmark. |
 | `release_earmark(vault_id, earmark_id, caller)` | `sender` OR active `beneficiary` | Releases an active, non-expired earmark strictly to `earmark.payee`. |
 | `reclaim_earmark(vault_id, earmark_id, sender)` | `sender` | Reclaims an expired (`now >= expires_at`) active earmark back into the vault's available balance. |
-| `update_beneficiary(vault_id, sender, beneficiary, allowance_per_period)` | `sender` | Adds a new beneficiary or settles and updates an existing beneficiary's allowance. |
+| `update_beneficiary(vault_id, sender, beneficiary, allowance_per_period)` | `sender` | Adds a new beneficiary (up to `MAX_BENEFICIARIES = 25`) or settles and updates an existing beneficiary's allowance. |
 | `remove_beneficiary(vault_id, sender, beneficiary)` | `sender` | Removes a beneficiary from the vault and updates `BeneficiaryVaults` index. |
+| `set_carry_over_cap(vault_id, sender, new_cap_periods)` | `sender` | Updates `carry_over_cap_periods` (`0` = uncapped) for future allowance settlements. |
 | `pause(vault_id, sender)` / `unpause(vault_id, sender)` | `sender` | Pauses or resumes deposits, claims, earmark creation, and earmark releases. |
 | `withdraw_remaining(vault_id, sender, amount)` | `sender` | Withdraws up to `balance - earmarked_balance` back to `sender`. |
+| `close_vault(vault_id, sender)` | `sender` | Closes an empty vault (`balance == 0` and `earmarked_balance == 0`) and cleans up storage. |
 
 ### Read-Only Views
 
+- `get_admin() -> Address`
 - `get_vault(vault_id) -> VaultInfo`
+- `get_available_balance(vault_id) -> i128`
 - `get_beneficiary(vault_id, beneficiary) -> BeneficiaryInfo`
 - `get_beneficiaries(vault_id) -> Vec<BeneficiaryInfo>`
+- `get_beneficiaries_page(vault_id, offset, limit) -> Vec<BeneficiaryInfo>`
 - `get_claimable_allowance(vault_id, beneficiary) -> i128`
 - `get_earmark(vault_id, earmark_id) -> EarmarkInfo`
 - `get_earmarks(vault_id) -> Vec<EarmarkInfo>`
+- `get_earmarks_page(vault_id, offset, limit) -> Vec<EarmarkInfo>`
 - `get_sender_vaults(sender) -> Vec<u64>`
 - `get_beneficiary_vaults(beneficiary) -> Vec<u64>`
 
@@ -109,6 +119,7 @@ make deploy-testnet
 
 | Key (`DataKey`) | Tier | Value |
 | --- | --- | --- |
+| `Admin` | Instance | `Address` (upgrade admin) |
 | `NextVaultId` | Instance | `u64` monotonic counter |
 | `Vault(vault_id)` | Persistent | `VaultInfo` |
 | `Beneficiary(vault_id, Address)` | Persistent | `BeneficiaryInfo` |
@@ -128,7 +139,7 @@ All reads and writes extend TTLs (`threshold = 17,280` ledgers / ~1 day, `bump =
 ### Contract Events
 
 Every state-changing call emits a typed `#[contractevent]`:
-`VaultCreated`, `Deposited`, `AllowanceClaimed`, `EarmarkCreated`, `EarmarkReleased`, `EarmarkReclaimed`, `BeneficiaryUpdated`, `BeneficiaryRemoved`, `VaultPaused`, `VaultUnpaused`, `RemainingWithdrawn`.
+`VaultCreated`, `Deposited`, `AllowanceClaimed`, `EarmarkCreated`, `EarmarkReleased`, `EarmarkReclaimed`, `EarmarkExpiryExtended`, `BeneficiaryUpdated`, `BeneficiaryRemoved`, `CarryOverCapUpdated`, `VaultPaused`, `VaultUnpaused`, `RemainingWithdrawn`, `VaultClosed`, `ContractUpgraded`.
 
 ### Typed Errors (`VaultError`)
 
@@ -150,6 +161,10 @@ Every state-changing call emits a typed `#[contractevent]`:
 | `14` | `DuplicateBeneficiary` | Duplicate address in `create_vault` |
 | `15` | `Overflow` | Checked arithmetic overflow |
 | `16` | `EmptyLabel` | Earmark label cannot be empty |
+| `17` | `AlreadyInitialized` | Contract admin already initialized |
+| `18` | `NotInitialized` | Contract admin not initialized |
+| `19` | `TooManyBeneficiaries` | Vault exceeds `MAX_BENEFICIARIES` (25) |
+| `20` | `VaultNotEmpty` | Cannot close vault with non-zero balance or earmarks |
 
 ---
 
@@ -157,7 +172,8 @@ Every state-changing call emits a typed `#[contractevent]`:
 
 - **No `unwrap()` / `panic!`:** All contract logic uses `Result<_, VaultError>` and checked arithmetic (`checked_add`, `checked_sub`, `checked_mul`).
 - **Role-based `require_auth()`:** Every state-changing entrypoint authenticates its caller and validates role ownership.
-- **Test suite (`contracts/vault/src/test.rs`):** Covers carry-over caps, uncapped partial payouts, earmark release/expiry/reclaim, pause/unpause, unauthenticated call rejection, every `VaultError` variant, and a multi-step family remittance scenario.
+- **Bounded iteration (`MAX_BENEFICIARIES = 25`):** Caps beneficiary list size per vault to prevent Soroban CPU/footprint DoS.
+- **Test suite (`contracts/vault/src/test.rs`):** Covers carry-over caps, uncapped partial payouts, earmark release/expiry/reclaim/extension, batch atomic earmarks, vault closure cleanup, paginated views, `MAX_BENEFICIARIES` enforcement, allowance math invariant sweeps, storage TTL extension across ledger advances, unauthenticated call rejection, every `VaultError` variant, and a multi-step family remittance scenario.
 
 ---
 
