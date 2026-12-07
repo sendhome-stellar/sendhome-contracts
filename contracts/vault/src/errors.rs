@@ -24,4 +24,5 @@ pub enum VaultError {
     AlreadyInitialized = 17,
     NotInitialized = 18,
     TooManyBeneficiaries = 19,
+    VaultNotEmpty = 20,
 }

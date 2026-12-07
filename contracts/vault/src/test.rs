@@ -642,3 +642,144 @@ fn test_extend_earmark_expiry() {
         200
     );
 }
+
+#[test]
+fn test_create_earmarks_batch_and_atomic_validation() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+    f.client.deposit(&vault_id, &f.sender, &1_000);
+
+    // Empty batch succeeds and returns empty Vec.
+    let empty: Vec<(Address, i128, String, u64)> = Vec::new(&f.env);
+    assert_eq!(
+        f.client.create_earmarks(&vault_id, &f.sender, &empty).len(),
+        0
+    );
+
+    // Atomic validation: 2nd item has empty label -> whole batch fails, state untouched.
+    let mut bad_label_batch = Vec::new(&f.env);
+    bad_label_batch.push_back((
+        f.school_payee.clone(),
+        200,
+        String::from_str(&f.env, "Rent"),
+        1_005_000,
+    ));
+    bad_label_batch.push_back((
+        f.school_payee.clone(),
+        300,
+        String::from_str(&f.env, ""),
+        1_005_000,
+    ));
+    assert_eq!(
+        f.client
+            .try_create_earmarks(&vault_id, &f.sender, &bad_label_batch),
+        Err(Ok(VaultError::EmptyLabel))
+    );
+    let vault_after_fail = f.client.get_vault(&vault_id);
+    assert_eq!(vault_after_fail.next_earmark_id, 1);
+    assert_eq!(vault_after_fail.earmarked_balance, 0);
+
+    // Atomic validation: aggregate exceeds available balance (600 + 500 > 1_000).
+    let mut over_budget = Vec::new(&f.env);
+    over_budget.push_back((
+        f.school_payee.clone(),
+        600,
+        String::from_str(&f.env, "Rent"),
+        1_005_000,
+    ));
+    over_budget.push_back((
+        f.school_payee.clone(),
+        500,
+        String::from_str(&f.env, "Tuition"),
+        1_005_000,
+    ));
+    assert_eq!(
+        f.client
+            .try_create_earmarks(&vault_id, &f.sender, &over_budget),
+        Err(Ok(VaultError::InsufficientBalance))
+    );
+    assert_eq!(f.client.get_vault(&vault_id).next_earmark_id, 1);
+
+    // Valid batch of 3 earmarks succeeds atomically.
+    let mut valid_batch = Vec::new(&f.env);
+    valid_batch.push_back((
+        f.school_payee.clone(),
+        300,
+        String::from_str(&f.env, "Rent"),
+        1_005_000,
+    ));
+    valid_batch.push_back((
+        f.school_payee.clone(),
+        200,
+        String::from_str(&f.env, "Utilities"),
+        1_006_000,
+    ));
+    valid_batch.push_back((
+        f.school_payee.clone(),
+        400,
+        String::from_str(&f.env, "Tuition"),
+        1_007_000,
+    ));
+
+    let ids = f.client.create_earmarks(&vault_id, &f.sender, &valid_batch);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.get(0), Some(1));
+    assert_eq!(ids.get(1), Some(2));
+    assert_eq!(ids.get(2), Some(3));
+
+    let vault = f.client.get_vault(&vault_id);
+    assert_eq!(vault.earmarked_balance, 900);
+    assert_eq!(vault.next_earmark_id, 4);
+}
+
+#[test]
+fn test_close_vault_cleanup_and_guards() {
+    let f = setup();
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+    bens.push_back((f.beneficiary_b.clone(), 50));
+
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+    f.client.deposit(&vault_id, &f.sender, &500);
+
+    // Unauthorized caller rejected.
+    assert_eq!(
+        f.client.try_close_vault(&vault_id, &f.stranger),
+        Err(Ok(VaultError::Unauthorized))
+    );
+
+    // Non-empty vault cannot be closed.
+    assert_eq!(
+        f.client.try_close_vault(&vault_id, &f.sender),
+        Err(Ok(VaultError::VaultNotEmpty))
+    );
+
+    // Withdraw remaining balance to 0, then close_vault succeeds.
+    f.client.withdraw_remaining(&vault_id, &f.sender, &500);
+    f.client.close_vault(&vault_id, &f.sender);
+
+    assert_eq!(
+        f.client.try_get_vault(&vault_id),
+        Err(Ok(VaultError::VaultNotFound))
+    );
+    assert_eq!(
+        f.client.try_get_beneficiary(&vault_id, &f.beneficiary_a),
+        Err(Ok(VaultError::BeneficiaryNotFound))
+    );
+    assert!(!f.client.get_sender_vaults(&f.sender).contains(vault_id));
+    assert!(!f
+        .client
+        .get_beneficiary_vaults(&f.beneficiary_a)
+        .contains(vault_id));
+    assert!(!f
+        .client
+        .get_beneficiary_vaults(&f.beneficiary_b)
+        .contains(vault_id));
+}

@@ -151,3 +151,12 @@ pub struct EarmarkExpiryExtended {
     pub old_expires_at: u64,
     pub new_expires_at: u64,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultClosed {
+    #[topic]
+    pub vault_id: u64,
+    #[topic]
+    pub sender: Address,
+}

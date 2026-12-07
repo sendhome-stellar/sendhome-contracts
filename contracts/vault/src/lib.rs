@@ -17,7 +17,7 @@ use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String, V
 use events::{
     AllowanceClaimed, BeneficiaryRemoved, BeneficiaryUpdated, CarryOverCapUpdated,
     ContractUpgraded, Deposited, EarmarkCreated, EarmarkExpiryExtended, EarmarkReclaimed,
-    EarmarkReleased, RemainingWithdrawn, VaultCreated, VaultPaused, VaultUnpaused,
+    EarmarkReleased, RemainingWithdrawn, VaultClosed, VaultCreated, VaultPaused, VaultUnpaused,
 };
 
 /// Maximum number of beneficiaries allowed per vault to bound storage and iteration costs.
@@ -313,6 +313,96 @@ impl SendHomeVault {
         .publish(&env);
 
         Ok(earmark_id)
+    }
+
+    /// Atomically creates multiple earmarks in a single transaction.
+    /// Each tuple is `(payee, amount, label, expires_at)`. Returns the created earmark IDs.
+    pub fn create_earmarks(
+        env: Env,
+        vault_id: u64,
+        sender: Address,
+        items: Vec<(Address, i128, String, u64)>,
+    ) -> Result<Vec<u64>, VaultError> {
+        sender.require_auth();
+
+        let mut vault = storage::get_vault(&env, vault_id)?;
+        if vault.sender != sender {
+            return Err(VaultError::Unauthorized);
+        }
+        if vault.paused {
+            return Err(VaultError::VaultPaused);
+        }
+
+        if items.is_empty() {
+            return Ok(Vec::new(&env));
+        }
+
+        // Pass 1: validate all items atomically before mutating any state.
+        let now = env.ledger().timestamp();
+        let mut total_amount: i128 = 0;
+        for (_, amount, label, expires_at) in items.iter() {
+            if amount <= 0 {
+                return Err(VaultError::InvalidAmount);
+            }
+            if label.is_empty() {
+                return Err(VaultError::EmptyLabel);
+            }
+            if expires_at <= now {
+                return Err(VaultError::InvalidExpiry);
+            }
+            total_amount = total_amount
+                .checked_add(amount)
+                .ok_or(VaultError::Overflow)?;
+        }
+
+        let available = math::available_balance(vault.balance, vault.earmarked_balance)?;
+        if available < total_amount {
+            return Err(VaultError::InsufficientBalance);
+        }
+
+        let new_next_id = vault
+            .next_earmark_id
+            .checked_add(u64::from(items.len()))
+            .ok_or(VaultError::Overflow)?;
+        let new_earmarked = vault
+            .earmarked_balance
+            .checked_add(total_amount)
+            .ok_or(VaultError::Overflow)?;
+
+        // Pass 2: persist each earmark and emit events.
+        let mut ids = Vec::new(&env);
+        let mut current_id = vault.next_earmark_id;
+        for (payee, amount, label, expires_at) in items.iter() {
+            let earmark = EarmarkInfo {
+                id: current_id,
+                vault_id,
+                payee: payee.clone(),
+                amount,
+                label: label.clone(),
+                expires_at,
+                status: EarmarkStatus::Active,
+            };
+            storage::set_earmark(&env, &earmark);
+
+            EarmarkCreated {
+                vault_id,
+                earmark_id: current_id,
+                payee,
+                amount,
+                label,
+                expires_at,
+            }
+            .publish(&env);
+
+            ids.push_back(current_id);
+            current_id = current_id.checked_add(1).ok_or(VaultError::Overflow)?;
+        }
+
+        vault.next_earmark_id = new_next_id;
+        vault.earmarked_balance = new_earmarked;
+        storage::set_vault(&env, &vault);
+
+        Ok(ids)
     }
 
     /// Releases an active, non-expired earmark strictly to its approved `payee`.
@@ -667,6 +757,31 @@ impl SendHomeVault {
         .publish(&env);
 
         Ok(vault.balance)
+    }
+
+    /// Closes an empty vault (zero balance and zero earmarked balance) and cleans up storage.
+    pub fn close_vault(env: Env, vault_id: u64, sender: Address) -> Result<(), VaultError> {
+        sender.require_auth();
+
+        let vault = storage::get_vault(&env, vault_id)?;
+        if vault.sender != sender {
+            return Err(VaultError::Unauthorized);
+        }
+        if vault.balance != 0 || vault.earmarked_balance != 0 {
+            return Err(VaultError::VaultNotEmpty);
+        }
+
+        for addr in vault.beneficiary_list.iter() {
+            storage::remove_beneficiary_record(&env, vault_id, &addr);
+            storage::remove_beneficiary_vault(&env, &addr, vault_id);
+        }
+
+        storage::remove_sender_vault(&env, &sender, vault_id);
+        storage::remove_vault(&env, vault_id);
+
+        VaultClosed { vault_id, sender }.publish(&env);
+
+        Ok(())
     }
 
     // -------------------------------------------------------------------------

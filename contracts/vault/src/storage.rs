@@ -69,6 +69,12 @@ pub fn set_vault(env: &Env, vault: &VaultInfo) {
     extend_instance(env);
 }
 
+pub fn remove_vault(env: &Env, vault_id: u64) {
+    let key = DataKey::Vault(vault_id);
+    env.storage().persistent().remove(&key);
+    extend_instance(env);
+}
+
 pub fn get_beneficiary(
     env: &Env,
     vault_id: u64,
@@ -139,6 +145,23 @@ pub fn add_sender_vault(env: &Env, sender: &Address, vault_id: u64) {
     if !list.contains(vault_id) {
         list.push_back(vault_id);
         env.storage().persistent().set(&key, &list);
+        extend_persistent(env, &key);
+    }
+}
+
+pub fn remove_sender_vault(env: &Env, sender: &Address, vault_id: u64) {
+    let key = DataKey::SenderVaults(sender.clone());
+    let list = get_sender_vaults(env, sender);
+    let mut updated = Vec::new(env);
+    for id in list.iter() {
+        if id != vault_id {
+            updated.push_back(id);
+        }
+    }
+    if updated.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &updated);
         extend_persistent(env, &key);
     }
 }
