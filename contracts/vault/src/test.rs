@@ -1,8 +1,14 @@
 #![cfg(test)]
 
-use crate::{EarmarkStatus, SendHomeVault, SendHomeVaultClient, VaultError, MAX_BENEFICIARIES};
+use crate::{
+    math::settle_accrued_allowance, BeneficiaryInfo, DataKey, EarmarkStatus, SendHomeVault,
+    SendHomeVaultClient, VaultError, MAX_BENEFICIARIES,
+};
 use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger},
+    testutils::{
+        storage::{Instance as _, Persistent as _},
+        Address as _, Events, Ledger,
+    },
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, String, Vec,
 };
@@ -861,4 +867,171 @@ fn test_available_balance_and_paginated_views() {
 
     assert_eq!(f.client.get_earmarks_page(&vault_id, &5, &2).len(), 0);
     assert_eq!(f.client.get_earmarks_page(&vault_id, &0, &0).len(), 0);
+}
+
+#[test]
+fn test_settle_accrued_allowance_edge_cases_and_invariants() {
+    let env = Env::default();
+    let addr = Address::generate(&env);
+
+    // period_secs == 0 -> InvalidPeriod
+    let base_info = BeneficiaryInfo {
+        address: addr.clone(),
+        allowance_per_period: 100,
+        last_settled_at: 1_000,
+        accrued_unclaimed: 50,
+        total_claimed: 0,
+    };
+    assert_eq!(
+        settle_accrued_allowance(&base_info, 0, 0, 2_000),
+        Err(VaultError::InvalidPeriod)
+    );
+
+    // now <= last_settled_at -> unchanged
+    assert_eq!(
+        settle_accrued_allowance(&base_info, 60, 2, 1_000),
+        Ok((50, 1_000))
+    );
+    assert_eq!(
+        settle_accrued_allowance(&base_info, 60, 2, 500),
+        Ok((50, 1_000))
+    );
+
+    // Overflow on extreme u64::MAX elapsed periods with i128::MAX allowance
+    let max_info = BeneficiaryInfo {
+        address: addr.clone(),
+        allowance_per_period: i128::MAX,
+        last_settled_at: 0,
+        accrued_unclaimed: 0,
+        total_claimed: 0,
+    };
+    assert_eq!(
+        settle_accrued_allowance(&max_info, 1, 0, u64::MAX),
+        Err(VaultError::Overflow)
+    );
+
+    // u64::MAX timestamp with small allowance and carry-over cap works without overflow
+    let small_info = BeneficiaryInfo {
+        address: addr.clone(),
+        allowance_per_period: 1,
+        last_settled_at: 0,
+        accrued_unclaimed: 0,
+        total_claimed: 0,
+    };
+    assert_eq!(
+        settle_accrued_allowance(&small_info, 1, 5, u64::MAX),
+        Ok((5, u64::MAX))
+    );
+
+    // Deterministic xorshift64 sweep over 500 parameter combinations
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for _ in 0..500 {
+        let allowance = i128::from((next_rand() % 1_000_000_000) + 1);
+        let period_secs = (next_rand() % 2_592_000) + 1;
+        let cap = (next_rand() % 101) as u32;
+        let last_settled_at = next_rand() % 1_000_000_000;
+        let delta_secs = next_rand() % (period_secs * 200);
+        let now = last_settled_at + delta_secs;
+        let accrued_unclaimed = i128::from(next_rand() % 1_000_000_000);
+
+        let info = BeneficiaryInfo {
+            address: addr.clone(),
+            allowance_per_period: allowance,
+            last_settled_at,
+            accrued_unclaimed,
+            total_claimed: 0,
+        };
+
+        let (total, new_settled_at) =
+            settle_accrued_allowance(&info, period_secs, cap, now).unwrap();
+
+        assert!(new_settled_at >= last_settled_at && new_settled_at <= now);
+        assert_eq!((new_settled_at - last_settled_at) % period_secs, 0);
+
+        let elapsed_periods = delta_secs / period_secs;
+        if elapsed_periods > 0 && cap > 0 {
+            assert!(total <= allowance * i128::from(cap));
+        }
+        if cap == 0 {
+            assert!(total >= accrued_unclaimed);
+        }
+    }
+}
+
+#[test]
+fn test_storage_ttl_extensions_across_ledger_advances() {
+    let f = setup();
+    f.env.ledger().with_mut(|li| {
+        li.sequence_number = 100;
+        li.max_entry_ttl = 1_000_000;
+    });
+
+    let mut bens = Vec::new(&f.env);
+    bens.push_back((f.beneficiary_a.clone(), 100));
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+    f.client.deposit(&vault_id, &f.sender, &500);
+    let earmark_id = f.client.create_earmark(
+        &vault_id,
+        &f.sender,
+        &f.school_payee,
+        &200,
+        &String::from_str(&f.env, "School"),
+        &1_005_000,
+    );
+
+    // Advance ledger sequence close to the 518_400 bump (below the 17_280 threshold).
+    f.env.ledger().with_mut(|li| {
+        li.sequence_number = 510_000;
+    });
+
+    f.env.as_contract(&f.client.address, || {
+        assert!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Vault(vault_id))
+                < 17_280
+        );
+    });
+
+    // Reading vault, beneficiary, and earmark extends their persistent TTLs back to 518_400.
+    let _ = f.client.get_vault(&vault_id);
+    let _ = f.client.get_beneficiary(&vault_id, &f.beneficiary_a);
+    let _ = f.client.get_earmark(&vault_id, &earmark_id);
+    // Writing (deposit) also extends instance TTL back to 518_400.
+    f.client.deposit(&vault_id, &f.sender, &100);
+
+    f.env.as_contract(&f.client.address, || {
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Vault(vault_id)),
+            518_400
+        );
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Beneficiary(vault_id, f.beneficiary_a.clone())),
+            518_400
+        );
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Earmark(vault_id, earmark_id)),
+            518_400
+        );
+        assert_eq!(f.env.storage().instance().get_ttl(), 518_400);
+    });
 }
