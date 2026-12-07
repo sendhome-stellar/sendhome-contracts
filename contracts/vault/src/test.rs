@@ -783,3 +783,82 @@ fn test_close_vault_cleanup_and_guards() {
         .get_beneficiary_vaults(&f.beneficiary_b)
         .contains(vault_id));
 }
+
+#[test]
+fn test_available_balance_and_paginated_views() {
+    let f = setup();
+
+    assert_eq!(
+        f.client.try_get_available_balance(&999),
+        Err(Ok(VaultError::VaultNotFound))
+    );
+
+    let mut bens = Vec::new(&f.env);
+    for idx in 1..=5 {
+        bens.push_back((Address::generate(&f.env), idx * 10));
+    }
+    let vault_id = f
+        .client
+        .create_vault(&f.sender, &f.token_id, &bens, &60, &0);
+    assert_eq!(f.client.get_available_balance(&vault_id), 0);
+
+    f.client.deposit(&vault_id, &f.sender, &1_000);
+    assert_eq!(f.client.get_available_balance(&vault_id), 1_000);
+
+    // Create 5 earmarks (100 each) -> available drops to 500.
+    let mut batch = Vec::new(&f.env);
+    for _ in 0..5 {
+        batch.push_back((
+            f.school_payee.clone(),
+            100,
+            String::from_str(&f.env, "Expense"),
+            1_005_000,
+        ));
+    }
+    f.client.create_earmarks(&vault_id, &f.sender, &batch);
+    assert_eq!(f.client.get_available_balance(&vault_id), 500);
+
+    // Release earmark 1 -> balance drops by 100, earmarked drops by 100, available stays 500.
+    f.client.release_earmark(&vault_id, &1, &f.sender);
+    assert_eq!(f.client.get_available_balance(&vault_id), 500);
+
+    // Expire and reclaim earmark 2 -> available increases to 600.
+    f.env.ledger().set_timestamp(1_005_000);
+    f.client.reclaim_earmark(&vault_id, &2, &f.sender);
+    assert_eq!(f.client.get_available_balance(&vault_id), 600);
+
+    // Paginated beneficiaries: 5 items total.
+    let b_p1 = f.client.get_beneficiaries_page(&vault_id, &0, &2);
+    assert_eq!(b_p1.len(), 2);
+    assert_eq!(b_p1.get(0).unwrap().allowance_per_period, 10);
+    assert_eq!(b_p1.get(1).unwrap().allowance_per_period, 20);
+
+    let b_p2 = f.client.get_beneficiaries_page(&vault_id, &2, &2);
+    assert_eq!(b_p2.len(), 2);
+    assert_eq!(b_p2.get(0).unwrap().allowance_per_period, 30);
+
+    let b_p3 = f.client.get_beneficiaries_page(&vault_id, &4, &2);
+    assert_eq!(b_p3.len(), 1);
+    assert_eq!(b_p3.get(0).unwrap().allowance_per_period, 50);
+
+    assert_eq!(f.client.get_beneficiaries_page(&vault_id, &5, &2).len(), 0);
+    assert_eq!(f.client.get_beneficiaries_page(&vault_id, &0, &0).len(), 0);
+
+    // Paginated earmarks: 5 items total (IDs 1..=5).
+    let e_p1 = f.client.get_earmarks_page(&vault_id, &0, &2);
+    assert_eq!(e_p1.len(), 2);
+    assert_eq!(e_p1.get(0).unwrap().id, 1);
+    assert_eq!(e_p1.get(1).unwrap().id, 2);
+
+    let e_p2 = f.client.get_earmarks_page(&vault_id, &2, &2);
+    assert_eq!(e_p2.len(), 2);
+    assert_eq!(e_p2.get(0).unwrap().id, 3);
+    assert_eq!(e_p2.get(1).unwrap().id, 4);
+
+    let e_p3 = f.client.get_earmarks_page(&vault_id, &4, &2);
+    assert_eq!(e_p3.len(), 1);
+    assert_eq!(e_p3.get(0).unwrap().id, 5);
+
+    assert_eq!(f.client.get_earmarks_page(&vault_id, &5, &2).len(), 0);
+    assert_eq!(f.client.get_earmarks_page(&vault_id, &0, &0).len(), 0);
+}

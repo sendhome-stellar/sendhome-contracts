@@ -796,6 +796,11 @@ impl SendHomeVault {
         storage::get_vault(&env, vault_id)
     }
 
+    pub fn get_available_balance(env: Env, vault_id: u64) -> Result<i128, VaultError> {
+        let vault = storage::get_vault(&env, vault_id)?;
+        math::available_balance(vault.balance, vault.earmarked_balance)
+    }
+
     pub fn get_beneficiary(
         env: Env,
         vault_id: u64,
@@ -810,6 +815,29 @@ impl SendHomeVault {
         for addr in vault.beneficiary_list.iter() {
             if let Ok(info) = storage::get_beneficiary(&env, vault_id, &addr) {
                 out.push_back(info);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_beneficiaries_page(
+        env: Env,
+        vault_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<BeneficiaryInfo>, VaultError> {
+        let vault = storage::get_vault(&env, vault_id)?;
+        let total = vault.beneficiary_list.len();
+        let mut out = Vec::new(&env);
+        if limit == 0 || offset >= total {
+            return Ok(out);
+        }
+        let end = offset.saturating_add(limit).min(total);
+        for idx in offset..end {
+            if let Some(addr) = vault.beneficiary_list.get(idx) {
+                if let Ok(info) = storage::get_beneficiary(&env, vault_id, &addr) {
+                    out.push_back(info);
+                }
             }
         }
         Ok(out)
@@ -850,6 +878,32 @@ impl SendHomeVault {
         let mut out = Vec::new(&env);
         let mut id = 1u64;
         while id < vault.next_earmark_id {
+            if let Ok(earmark) = storage::get_earmark(&env, vault_id, id) {
+                out.push_back(earmark);
+            }
+            id = id.saturating_add(1);
+        }
+        Ok(out)
+    }
+
+    pub fn get_earmarks_page(
+        env: Env,
+        vault_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<EarmarkInfo>, VaultError> {
+        let vault = storage::get_vault(&env, vault_id)?;
+        let total = vault.next_earmark_id.saturating_sub(1);
+        let mut out = Vec::new(&env);
+        let offset_u64 = u64::from(offset);
+        if limit == 0 || offset_u64 >= total {
+            return Ok(out);
+        }
+        let mut id = 1u64.saturating_add(offset_u64);
+        let end_id = id
+            .saturating_add(u64::from(limit))
+            .min(vault.next_earmark_id);
+        while id < end_id {
             if let Ok(earmark) = storage::get_earmark(&env, vault_id, id) {
                 out.push_back(earmark);
             }
